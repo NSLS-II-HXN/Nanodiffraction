@@ -261,18 +261,104 @@ def align_im_stack(im_stack):
     trans_matrix = np.column_stack([-b,-a])
     return out, trans_matrix
 
-def align_im_stack_v1(im_stack, method='TRANSLATION', ref='previous'):
-    # default stacking axis is zero
-    if method == 'TRANSLATION':
-        sr = StackReg(StackReg.TRANSLATION)
-    elif method == 'RIGID_BODY':
-        sr = StackReg(StackReg.RIGID_BODY)
-    elif method == 'AFFINE':
-        sr = StackReg(StackReg.AFFINE)
+def _corr_shift(ref, img, upsample=100):
+    # Sub-pixel (row, col) shift d such that np.roll(img, d) best matches ref.
+    ref = ref - ref.mean()
+    img = img - img.mean()
+    spec = np.fft.fft2(ref) * np.conj(np.fft.fft2(img))
+    cc = np.fft.ifft2(spec).real
+    peak = np.array(np.unravel_index(np.argmax(cc), cc.shape))
+    coarse = np.where(peak > np.array(cc.shape) / 2, peak - np.array(cc.shape), peak)
+    # Evaluate the cross-correlation on a fine grid within +-1.5 px of the coarse peak (matrix-multiply DFT).
+    offs = np.arange(-int(1.5 * upsample), int(1.5 * upsample) + 1) / upsample
+    rows = coarse[0] + offs
+    cols = coarse[1] + offs
+    er = np.exp(2j * np.pi * np.outer(rows, np.fft.fftfreq(cc.shape[0])))
+    ec = np.exp(2j * np.pi * np.outer(np.fft.fftfreq(cc.shape[1]), cols))
+    fine = (er @ spec @ ec).real
+    i, j = np.unravel_index(np.argmax(fine), fine.shape)
+    return np.array([rows[i], cols[j]])
 
-    #sr = StackReg(StackReg.RIGID_BODY)
-    tmats = sr.register_stack(im_stack, reference=ref)
-    out = sr.transform_stack(im_stack)
+def corr_shifts(im_stack, reference='previous'):
+    # (N, 2) cumulative (row, col) shifts in the same convention as align_im_stack's trans_matrix
+    n = im_stack.shape[0]
+    shifts = np.zeros((n, 2))
+    if reference == 'previous':
+        for i in range(1, n):
+            shifts[i] = _corr_shift(im_stack[i - 1], im_stack[i])
+        return np.cumsum(shifts, axis=0)
+    if reference == 'first':
+        ref = im_stack[0]
+    elif reference == 'mean':
+        ref = im_stack.mean(axis=0)
+    else:
+        raise ValueError("reference must be 'previous', 'first' or 'mean'.")
+    for i in range(n):
+        shifts[i] = _corr_shift(ref, im_stack[i])
+    return shifts
+
+def _normalize_for_registration(im_stack, normalize):
+    # Normalized copy used only to estimate shifts; the transforms are applied to the original stack.
+    if normalize is None:
+        return im_stack
+    if normalize not in ('frame', 'minmax'):
+        raise ValueError("normalize must be None, 'frame' or 'minmax'.")
+    stack = np.array(im_stack, dtype=np.float32)
+    flat = stack.reshape(stack.shape[0], -1)
+    if normalize == 'frame':
+        scale = flat.std(axis=1)
+        offset = flat.mean(axis=1)
+    else:
+        offset = flat.min(axis=1)
+        scale = flat.max(axis=1) - offset
+    scale[scale == 0] = 1.0  # constant frames
+    return ((flat - offset[:, None]) / scale[:, None]).reshape(stack.shape)
+
+def align_im_stack_corr(im_stack, reference='previous', normalize=None):
+    # FFT cross-correlation alternative to align_im_stack; same return convention
+    trans_matrix = corr_shifts(_normalize_for_registration(im_stack, normalize), reference)
+    out = interp_sub_pix(np.array(im_stack, dtype=np.float32), trans_matrix)
+    return out, trans_matrix
+
+def align_im_stack_v1(im_stack, method='TRANSLATION', ref='previous', normalize=None, output_file=None, threshold=None):
+    """Return (aligned stack, transforms), optionally saving the stack as a float32 TIFF.
+
+    output_file is a full filename (str or PathLike). Parent directories are
+    created if needed; an existing file is overwritten. None disables saving.
+    threshold optionally sets input values below it to zero and above it to
+    threshold, without modifying the caller's array. This happens before
+    normalization and alignment and affects both returned and saved images.
+    Alignment interpolation may introduce intermediate values.
+    """
+    # default stacking axis is zero
+    if threshold is not None:
+        if not isinstance(threshold, (int, float, np.integer, np.floating)) or not np.isfinite(threshold):
+            raise ValueError("threshold must be a finite real number or None.")
+        im_stack = np.where(im_stack < threshold, 0,
+                            np.where(im_stack > threshold, threshold, im_stack))
+    reg_stack = _normalize_for_registration(im_stack, normalize)
+    if method == 'CORRELATION':
+        shifts = corr_shifts(reg_stack, ref)
+        tmats = np.tile(np.eye(3), (im_stack.shape[0], 1, 1))
+        tmats[:, 0, 2] = -shifts[:, 1]  # x; process_3d_v1 samples at t@p + u, so u = -shift
+        tmats[:, 1, 2] = -shifts[:, 0]  # y
+        out = interp_sub_pix_v1(np.array(im_stack, dtype=np.float32), tmats)
+    else:
+        if method == 'TRANSLATION':
+            sr = StackReg(StackReg.TRANSLATION)
+        elif method == 'RIGID_BODY':
+            sr = StackReg(StackReg.RIGID_BODY)
+        elif method == 'AFFINE':
+            sr = StackReg(StackReg.AFFINE)
+
+        #sr = StackReg(StackReg.RIGID_BODY)
+        tmats = sr.register_stack(reg_stack, reference=ref)
+        out = sr.transform_stack(im_stack)
+    if output_file is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
+        tifffile.imwrite(output_file, out.astype(np.float32), imagej=True,
+                         photometric='minisblack')
+        print(f"save aligned stack to {output_file}")
     return out, tmats
 
 
@@ -1395,13 +1481,12 @@ class RSM:
             ref_name = method['mask']
             mask = np.zeros_like(self.fluo_stack[0])
             threshold = method['mask threshold']
-            if ref_name == 'tot':
-                maxV = np.max(self.tot)
-                mask[self.tot > threshold*maxV] = 1
-            else:
-                ref_im = self.fluo_stack[self.fluo_names.index(ref_name)]
-                maxV = np.max(ref_im)
-                mask[ref_im > threshold*maxV] = 1
+            direction = method.get('mask direction', 'greater')
+            if direction not in ('greater', 'less'):
+                raise ValueError("method['mask direction'] must be 'greater' or 'less'.")
+            ref_im = self.tot if ref_name == 'tot' else self.fluo_stack[self.fluo_names.index(ref_name)]
+            cutoff = threshold * np.max(ref_im)
+            mask[(ref_im > cutoff) if direction == 'greater' else (ref_im < cutoff)] = 1
             if self.strain.ndim == 3: 
                 self.strain *= mask[np.newaxis,:,:]
             else:
@@ -1631,13 +1716,14 @@ class RSM:
 def cen_of_mass(c):
     c = c.ravel()
     tot = np.sum(c)
+    half_tot = tot / 2
     n = np.size(c)
     a = 0
     idx = n//2
     for i in range(n):
         a = a + c[i]
-        if a > tot/2:
-            idx = i - (a-tot/2)/c[i]
+        if a > half_tot:
+            idx = i - (a-half_tot)/c[i]
             break
     return idx-n//2
 def rsm_cen_x_y(data):
